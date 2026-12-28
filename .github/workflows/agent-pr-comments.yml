@@ -186,9 +186,12 @@ jobs:
           CHANGE_TYPE: ${{ steps.guard.outputs.change_type }}
         run: |
           set -euo pipefail
-          template_file=".github/prompts/pr-comments-prompt.md"
+          template_file="$RUNNER_TEMP/pr-comments-prompt-template.md"
+          renderer="$RUNNER_TEMP/render-prompt.py"
+          git show "origin/main:.github/prompts/pr-comments-prompt.md" > "$template_file"
+          git show "origin/main:.github/scripts/render-prompt.py" > "$renderer"
           prompt_file="$RUNNER_TEMP/pr-comments-prompt.md"
-          python3 .github/scripts/render-prompt.py "$template_file" "$prompt_file"
+          python3 "$renderer" "$template_file" "$prompt_file"
           log_file="$RUNNER_TEMP/pr-comments-agent.log"
           echo "exit_code=1" >> "$GITHUB_OUTPUT"
           if opencode run --standalone --auto --archived --model opencode/deepseek-v4.1-flash-free "$(cat "$prompt_file")" > "$log_file" 2>&1; then
