@@ -1,0 +1,206 @@
+name: Coding Agent
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: coding-agent-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    if: github.event.label.name == 'agent-ready' && github.event.issue.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check eligibility
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          issue_json=$(gh issue view "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels)
+          state=$(jq -r '.state' <<<"$issue_json")
+          has_label=$(jq -r '[.labels[].name] | index("agent-ready") != null' <<<"$issue_json")
+          if [ "$state" != "OPEN" ] || [ "$has_label" != "true" ]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "agent/issue-${ISSUE_NUMBER}" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr_number" ]; then
+            gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Coding agent skipped: PR #${pr_number} is already open for this issue."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate secrets
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          FIGMA_MCP_TOKEN: ${{ secrets.FIGMA_MCP_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$OPENCODE_API_KEY" ] || missing+=("OPENCODE_API_KEY")
+          [ -n "$FIGMA_MCP_TOKEN" ] || missing+=("FIGMA_MCP_TOKEN")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing repository secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Remove trigger label
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "agent-ready"
+
+      - name: Checkout
+        if: steps.guard.outputs.eligible == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare branch
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "agent/issue-${ISSUE_NUMBER}" origin/main
+
+      - name: Set up PHP
+        if: steps.guard.outputs.eligible == 'true'
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: '8.5'
+          tools: composer:v2
+          coverage: none
+
+      - name: Set up Node.js
+        if: steps.guard.outputs.eligible == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Set up application
+        if: steps.guard.outputs.eligible == 'true'
+        run: composer setup
+
+      - name: Install OpenCode
+        if: steps.guard.outputs.eligible == 'true'
+        run: npm install -g @opencode/cli@2.6.3
+
+      - name: Run OpenCode agent
+        id: agent
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          FIGMA_MCP_TOKEN: ${{ secrets.FIGMA_MCP_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          AGENT_SUMMARY_FILE: ${{ runner.temp }}/agent-pr-summary.md
+        run: |
+          set -euo pipefail
+          template_file=".github/prompts/coding-agent-prompt.md"
+          prompt_file="$RUNNER_TEMP/agent-prompt.md"
+          log_file="$RUNNER_TEMP/agent.log"
+          python3 - "$template_file" "$prompt_file" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          template = pathlib.Path(sys.argv[1]).read_text()
+          values = {
+              key: os.environ.get(key, "")
+              for key in ("ISSUE_NUMBER", "ISSUE_TITLE", "ISSUE_BODY", "AGENT_SUMMARY_FILE")
+          }
+          rendered = re.sub(
+              r"\{\{(\w+)\}\}",
+              lambda match: values.get(match.group(1), match.group(0)),
+              template,
+          )
+          pathlib.Path(sys.argv[2]).write_text(rendered)
+          PY
+
+          echo "exit_code=1" >> "$GITHUB_OUTPUT"
+          if opencode run --standalone --auto --archived --model opencode-go/deepseek-v4.1-flash "$(cat "$prompt_file")" > "$log_file" 2>&1; then
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          fi
+          tail -n 80 "$log_file" || true
+
+      - name: Create PR or report failure
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          AGENT_EXIT_CODE: ${{ steps.agent.outputs.exit_code }}
+          AGENT_SUMMARY_FILE: ${{ runner.temp }}/agent-pr-summary.md
+          BRANCH: agent/issue-${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+
+          report_failure() {
+            local reason="$1"
+            {
+              printf 'Coding agent failed for this issue: %s\n\n' "$reason"
+              printf 'See the workflow run for full logs: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            } > "$RUNNER_TEMP/failure-comment.md"
+            gh label create agent-failed --repo "$GITHUB_REPOSITORY" --color d93f0b --description "Coding agent run failed" --force >/dev/null 2>&1 || true
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label agent-failed
+            gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/failure-comment.md"
+            exit 1
+          }
+
+          if [ "${AGENT_EXIT_CODE:-1}" != "0" ]; then
+            report_failure "OpenCode exited with status ${AGENT_EXIT_CODE:-unknown}."
+          fi
+          if [ ! -s "$AGENT_SUMMARY_FILE" ]; then
+            report_failure "Agent did not write a passing test summary."
+          fi
+
+          has_changes=false
+          if [ -n "$(git status --porcelain)" ] || [ "$(git rev-list --count origin/main..HEAD)" -gt 0 ]; then
+            has_changes=true
+          fi
+          if [ "$has_changes" != "true" ]; then
+            report_failure "Agent produced no repository changes."
+          fi
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "agent: resolve issue #${ISSUE_NUMBER}"
+          fi
+
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          {
+            cat "$AGENT_SUMMARY_FILE"
+            printf '\nCloses #%s\n\n' "$ISSUE_NUMBER"
+            printf 'Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/pr-body.md"
+
+          if ! pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/pr-body.md" 2>"$RUNNER_TEMP/pr-create.err"); then
+            report_failure "Failed to create pull request: $(tr '\n' ' ' < "$RUNNER_TEMP/pr-create.err" | tail -c 500)"
+          fi
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label agent-failed >/dev/null 2>&1 || true
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Coding agent opened PR: ${pr_url}"
