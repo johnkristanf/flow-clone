@@ -1,0 +1,243 @@
+name: Agent PR Comments
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: agent-pr-comments-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: >
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.type != 'Bot' &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check eligibility
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_FILE: ${{ runner.temp }}/pr-trigger-comment.md
+        run: |
+          set -euo pipefail
+          if ! pr_json=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json number,state,headRefName,headRefOid,isCrossRepository 2>/dev/null); then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          state=$(jq -r '.state' <<<"$pr_json")
+          branch=$(jq -r '.headRefName' <<<"$pr_json")
+          head_sha=$(jq -r '.headRefOid' <<<"$pr_json")
+          is_cross_repository=$(jq -r '.isCrossRepository' <<<"$pr_json")
+          if [ "$state" != "OPEN" ] || [ "$is_cross_repository" = "true" ] || [[ "$branch" != agent/issue-* ]]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf '%s' "$COMMENT_BODY" > "$COMMENT_FILE"
+          parse_json=$(python3 - "$COMMENT_FILE" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text()
+          aliases = {
+              "feature": ("/feature", "feature"),
+              "feat": ("/feature", "feature"),
+              "enhancement": ("/feature", "feature"),
+              "enhance": ("/feature", "feature"),
+              "fix": ("/fix", "bug fix"),
+              "bugfix": ("/fix", "bug fix"),
+              "bug": ("/fix", "bug fix"),
+              "refactor": ("/refactor", "refactor"),
+              "test": ("/test", "tests"),
+              "tests": ("/test", "tests"),
+          }
+          match = re.match(r"^\s*/([A-Za-z][A-Za-z0-9_-]*)(?:\s+|$)", text)
+          if match:
+              name = match.group(1).lower()
+              if name in aliases:
+                  command, change_type = aliases[name]
+                  print(json.dumps({"command": command, "change_type": change_type, "ignored": False}))
+              else:
+                  print(json.dumps({"command": "/" + name, "change_type": "unknown", "ignored": True}))
+          else:
+              print(json.dumps({"command": "none", "change_type": "general", "ignored": False}))
+          PY
+          )
+          command=$(jq -r '.command' <<<"$parse_json")
+          change_type=$(jq -r '.change_type' <<<"$parse_json")
+          if [ "$(jq -r '.ignored' <<<"$parse_json")" = "true" ]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "eligible=true"
+            echo "pr_number=$PR_NUMBER"
+            echo "branch=$branch"
+            echo "head_sha=$head_sha"
+            echo "command=$command"
+            echo "change_type=$change_type"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate secrets
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          FIGMA_MCP_TOKEN: ${{ secrets.FIGMA_MCP_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$OPENCODE_API_KEY" ] || missing+=("OPENCODE_API_KEY")
+          [ -n "$FIGMA_MCP_TOKEN" ] || missing+=("FIGMA_MCP_TOKEN")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing repository secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Checkout PR branch
+        if: steps.guard.outputs.eligible == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.guard.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare branch
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          BRANCH: ${{ steps.guard.outputs.branch }}
+          HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH" "$HEAD_SHA"
+
+      - name: Set up PHP
+        if: steps.guard.outputs.eligible == 'true'
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: '8.5'
+          tools: composer:v2
+          coverage: none
+
+      - name: Set up Node.js
+        if: steps.guard.outputs.eligible == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Set up application
+        if: steps.guard.outputs.eligible == 'true'
+        run: composer setup
+
+      - name: Install OpenCode
+        if: steps.guard.outputs.eligible == 'true'
+        run: npm install -g @opencode/cli@2.6.3
+
+      - name: Collect PR comments
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          PR_COMMENTS_FILE: ${{ runner.temp }}/pr-comments.json
+        run: |
+          set -euo pipefail
+          conversation_file="$RUNNER_TEMP/conversation-comments.json"
+          review_file="$RUNNER_TEMP/review-comments.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" | jq 'add // []' > "$conversation_file"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" | jq 'add // []' > "$review_file"
+          jq -n \
+            --slurpfile conversation "$conversation_file" \
+            --slurpfile review "$review_file" \
+            '{conversation_comments: ($conversation[0] // []), review_comments: ($review[0] // [])}' \
+            > "$PR_COMMENTS_FILE"
+
+      - name: Run OpenCode agent
+        id: agent
+        if: steps.guard.outputs.eligible == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          FIGMA_MCP_TOKEN: ${{ secrets.FIGMA_MCP_TOKEN }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          PR_TITLE: ${{ github.event.issue.title }}
+          BRANCH: ${{ steps.guard.outputs.branch }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+          COMMENT_FILE: ${{ runner.temp }}/pr-trigger-comment.md
+          PR_COMMENTS_FILE: ${{ runner.temp }}/pr-comments.json
+          COMMAND: ${{ steps.guard.outputs.command }}
+          CHANGE_TYPE: ${{ steps.guard.outputs.change_type }}
+        run: |
+          set -euo pipefail
+          template_file=".github/prompts/pr-comments-prompt.md"
+          prompt_file="$RUNNER_TEMP/pr-comments-prompt.md"
+          python3 .github/scripts/render-prompt.py "$template_file" "$prompt_file"
+          log_file="$RUNNER_TEMP/pr-comments-agent.log"
+          echo "exit_code=1" >> "$GITHUB_OUTPUT"
+          if opencode run --standalone --auto --archived --model opencode/deepseek-v4.1-flash-free "$(cat "$prompt_file")" > "$log_file" 2>&1; then
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          fi
+          tail -n 80 "$log_file" || true
+
+      - name: Commit and push changes
+        id: push
+        if: steps.guard.outputs.eligible == 'true' && steps.agent.outputs.exit_code == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          BRANCH: ${{ steps.guard.outputs.branch }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git add -A
+          git commit -m "fix: apply PR #${PR_NUMBER} comment feedback"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          gh workflow run tests --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label agent-failed >/dev/null 2>&1 || true
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Coding agent applied the requested changes from ${COMMENT_URL}, pushed them to \`${BRANCH}\`, and re-ran the CI checks."
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Report no changes
+        if: steps.guard.outputs.eligible == 'true' && steps.agent.outputs.exit_code == '0' && steps.push.outputs.changed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+        run: gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Coding agent reviewed ${COMMENT_URL} and made no repository changes."
+
+      - name: Report agent failure
+        if: steps.guard.outputs.eligible == 'true' && steps.agent.outputs.exit_code != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+        run: |
+          set -euo pipefail
+          gh label create agent-failed --repo "$GITHUB_REPOSITORY" --color d93f0b --description "Coding agent run failed" --force >/dev/null 2>&1 || true
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label agent-failed
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Coding agent failed to apply the requested changes from ${COMMENT_URL}. See the workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          exit 1
