@@ -137,7 +137,7 @@ jobs:
           PY
 
           echo "exit_code=1" >> "$GITHUB_OUTPUT"
-          if opencode run --standalone --auto --archived --model opencode-go/deepseek-v4.1-flash "$(cat "$prompt_file")" > "$log_file" 2>&1; then
+          if opencode run --standalone --auto --archived --model opencode/deepseek-v4.1-flash-free "$(cat "$prompt_file")" > "$log_file" 2>&1; then
             echo "exit_code=0" >> "$GITHUB_OUTPUT"
           else
             status=$?

@@ -7,7 +7,7 @@ Label an open issue `agent-ready` to have a coding agent implement it, run tests
 ### How it works
 
 - The workflow is `.github/workflows/coding-agent.yml`. It runs only when `agent-ready` is added to an open issue, removes the label when it starts, and never runs two agents for the same issue at once.
-- The agent runs OpenCode (`opencode-go/deepseek-v4.1-flash`) with the repository's `opencode.json`, which exposes Figma's remote MCP server for reading designs.
+- The agent runs OpenCode (`opencode/deepseek-v4.1-flash-free`) with the repository's `opencode.json`, which exposes Figma's remote MCP server for reading designs.
 - The agent implements the change, adds/updates tests, and runs the test suite. The workflow has no GitHub token in the agent step.
 - If the agent reports passing tests, the workflow commits to `agent/issue-<N>`, pushes it, and opens a pull request to `main` that closes the issue. If the agent fails or tests fail, it comments the failure on the issue and adds `agent-failed`; no PR is opened.
 - A failed run does not retry automatically. Fix the issue or secrets, then remove and re-add `agent-ready` (or re-add it if needed) to retry. If an open PR already exists for the branch, the run is skipped.
