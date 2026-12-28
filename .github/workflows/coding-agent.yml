@@ -1,4 +1,4 @@
-aname: Coding Agent
+name: Coding Agent
 
 on:
   issues:
