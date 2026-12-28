@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "setup-matt-pocock-skills": {
+      "commit": "a4351dd7ce7ab86cc94a183efb05abaccbae2470",
+      "computedHash": "9374516d587925001361f819bf849fbd023255deaf8b0b33d1e26fc2f1b50d05",
+      "skillPath": "skills/engineering/setup-matt-pocock-skills/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "to-spec": {
+      "commit": "a4351dd7ce7ab86cc94a183efb05abaccbae2470",
+      "computedHash": "eb934b5eda9523c7853a2741544bd4721ee1bea471f5a04f8397827f67bdbdda",
+      "skillPath": "skills/engineering/to-spec/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "to-tickets": {
+      "commit": "a4351dd7ce7ab86cc94a183efb05abaccbae2470",
+      "computedHash": "47fd8213fdeb06518742443d9acee53deeded22572a88d8528dfca523234503b",
+      "skillPath": "skills/engineering/to-tickets/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

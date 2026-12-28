@@ -1,4 +1,4 @@
-name: Coding Agent
+aname: Coding Agent
 
 on:
   issues:
@@ -117,24 +117,7 @@ jobs:
           template_file=".github/prompts/coding-agent-prompt.md"
           prompt_file="$RUNNER_TEMP/agent-prompt.md"
           log_file="$RUNNER_TEMP/agent.log"
-          python3 - "$template_file" "$prompt_file" <<'PY'
-          import os
-          import pathlib
-          import re
-          import sys
-
-          template = pathlib.Path(sys.argv[1]).read_text()
-          values = {
-              key: os.environ.get(key, "")
-              for key in ("ISSUE_NUMBER", "ISSUE_TITLE", "ISSUE_BODY", "AGENT_SUMMARY_FILE")
-          }
-          rendered = re.sub(
-              r"\{\{(\w+)\}\}",
-              lambda match: values.get(match.group(1), match.group(0)),
-              template,
-          )
-          pathlib.Path(sys.argv[2]).write_text(rendered)
-          PY
+          python3 .github/scripts/render-prompt.py "$template_file" "$prompt_file"
 
           echo "exit_code=1" >> "$GITHUB_OUTPUT"
           if opencode run --standalone --auto --archived --model opencode/deepseek-v4.1-flash-free "$(cat "$prompt_file")" > "$log_file" 2>&1; then

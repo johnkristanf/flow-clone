@@ -11,15 +11,16 @@ Label an open issue `agent-ready` to have a coding agent implement it, run tests
 - The agent implements the change, adds/updates tests, and runs the test suite. The workflow has no GitHub token in the agent step.
 - If the agent reports passing tests, the workflow commits to `agent/issue-<N>`, pushes it, and opens a pull request to `main` that closes the issue. If the agent fails or tests fail, it comments the failure on the issue and adds `agent-failed`; no PR is opened.
 - A failed run does not retry automatically. Fix the issue or secrets, then remove and re-add `agent-ready` (or re-add it if needed) to retry. If an open PR already exists for the branch, the run is skipped.
+- The `tests` workflow runs `composer ci:check` on every pull request. When it fails on an `agent/issue-*` PR, `.github/workflows/agent-fix-ci.yml` downloads the failed CI log, runs the same coding agent to fix the errors, verifies `composer ci:check`, pushes the fixes to the PR branch, and re-runs `tests`. Each run tries up to 5 agent fixes before reporting failure on the PR.
 - The agent never merges or force-pushes `main`.
 
 ### Repository setup
 
 1. Add repository secrets:
-   - `OPENCODE_API_KEY` — OpenCode Go API key (personal or service account key).
-   - `FIGMA_MCP_TOKEN` — Figma remote MCP OAuth access token used as `Authorization: Bearer ...`.
+    - `OPENCODE_API_KEY` — OpenCode API key.
+    - `FIGMA_MCP_TOKEN` — Figma remote MCP OAuth access token used as `Authorization: Bearer ...`.
 2. Create labels `agent-ready` and `agent-failed` (the workflow also creates `agent-failed` on demand).
-3. Ensure **Settings → Actions → General → Workflow permissions** has **Allow GitHub Actions to create and approve pull requests** enabled. The workflow itself requests `contents: write`, `issues: write`, and `pull-requests: write`.
+3. Ensure **Settings → Actions → General → Workflow permissions** has **Allow GitHub Actions to create and approve pull requests** enabled. The workflows request `contents: write`, `issues: write`, `pull-requests: write`, and `actions: write` (for re-running CI checks).
 
 ### Figma token
 
